@@ -315,6 +315,7 @@ export function normalizeServer(input, existingServers, previous) {
     name,
     groupId,
     enabled: asBoolean(input.enabled, previous?.enabled ?? true),
+    progressive: asBoolean(input.progressive, previous?.progressive ?? true),
     transport,
     url: transport === 'stdio' ? '' : url,
     command: transport === 'stdio' ? command : '',

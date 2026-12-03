@@ -58,13 +58,15 @@ const credentials = {
 }
 
 const tools = new Map()
+const toolOptions = new Map()
 const ctx = {
   logger,
   tools: {
-    register(definition) {
+    register(definition, options = {}) {
       if (tools.has(definition.name)) throw new Error(`tool already registered: ${definition.name}`)
       tools.set(definition.name, definition)
-      return () => { tools.delete(definition.name) }
+      toolOptions.set(definition.name, options)
+      return () => { tools.delete(definition.name); toolOptions.delete(definition.name) }
     },
   },
   connection: { requestRejection: () => undefined },
@@ -113,6 +115,13 @@ check('fc2.com is not mistaken for IPv6 ULA', isPrivateHost('fc2.com') === false
 const servers = await startMockServers()
 const controller = new McpGuiController(ctx)
 await controller.initialize()
+
+// Existing coverage exercises full tool injection; the progressive tests opt in explicitly.
+const saveServerRaw = controller.saveServer.bind(controller)
+controller.saveServer = (input = {}) => saveServerRaw({
+  ...input,
+  server: { ...(input.server ?? {}), progressive: input.server?.progressive ?? false },
+})
 
 try {
   // 1. Static token service.
@@ -997,6 +1006,64 @@ try {
   await controller.deleteGroup(group.id)
   check('group deletion removes the group credential', ![...records.keys()].some((key) => key === `mcp-gui/group/${group.id}`))
   check('group deletion removes the group row', controller.state().groups.every((entry) => entry.id !== group.id))
+
+  // 4e. Progressive disclosure is the default and loads full definitions on demand.
+  const progressive = await saveServerRaw({
+    server: {
+      name: 'progressive',
+      enabled: true,
+      transport: 'streamable-http',
+      url: `${servers.httpOrigin}/mcp`,
+      headers: [{ name: 'Authorization', secret: true }],
+      auth: { mode: 'static' },
+      tls: { mode: 'default' },
+    },
+    headerValues: { Authorization: 'Bearer test-token' },
+  })
+  const progressiveState = await waitState(controller, progressive.id)
+  check('progressive disclosure defaults on', progressive.progressive === true && progressiveState?.status?.state === 'connected', JSON.stringify(progressiveState?.status))
+  const loaderName = 'mcp__progressive__load_tool'
+  const loader = tools.get(loaderName)
+  check('progressive mode registers only a loader', loader !== undefined && tools.get('mcp__progressive__echo') === undefined, [...tools.keys()].join(','))
+  check('loader directory uses the upstream MCP server name', loader?.description.includes('MCP server "mock-mcp 1.0.0"') && loader?.description.includes('- echo') && loader?.description.includes('Do NOT prefix') && loader?.description.includes('mock-mcp:echo'), loader?.description?.slice(0, 400))
+  const agentA = { id: 'scope-agent-a' }
+  const agentB = { id: 'scope-agent-b' }
+  const loadResult = await loader.execute({ tools: ['progressive:echo', 'mock-mcp:add'] }, { signal: AbortSignal.timeout(5_000), agent: agentA })
+  check('loader strips config and upstream server prefixes', typeof loadResult === 'string' && /Processed 2 tool/.test(loadResult) && tools.get('mcp__progressive__echo') !== undefined && tools.get('mcp__progressive__add') !== undefined, loadResult)
+  const scope = toolOptions.get('mcp__progressive__echo')?.when
+  check('loaded tool is scoped to the caller Agent', typeof scope === 'function' && scope({ agent: agentA }) === true && scope({ agent: agentB }) === false, typeof scope)
+  await loader.execute({ tool: 'echo' }, { signal: AbortSignal.timeout(5_000), agent: agentB })
+  check('another Agent can load the same tool independently', scope({ agent: agentB }) === true)
+  const progressiveEcho = tools.get('mcp__progressive__echo')
+  const progressiveResult = await progressiveEcho.execute({ text: 'progressive' }, { signal: AbortSignal.timeout(5_000) })
+  check('loaded tool executes normally', progressiveResult === 'progressive', progressiveResult)
+  const progressiveAdd = tools.get('mcp__progressive__add')
+  const progressiveSum = await progressiveAdd.execute({ a: 2, b: 3 }, { signal: AbortSignal.timeout(5_000) })
+  check('second tool from a multi-load executes', progressiveSum === '5', progressiveSum)
+  await controller.deleteServer(progressive.id)
+
+  const toggle = await saveServerRaw({
+    server: {
+      name: 'progressive-toggle',
+      enabled: true,
+      progressive: false,
+      transport: 'streamable-http',
+      url: `${servers.httpOrigin}/mcp`,
+      headers: [{ name: 'Authorization', secret: true }],
+      auth: { mode: 'static' },
+      tls: { mode: 'default' },
+    },
+    headerValues: { Authorization: 'Bearer test-token' },
+  })
+  await waitState(controller, toggle.id)
+  check('progressive off registers all tools', tools.get('mcp__progressive-toggle__echo') !== undefined)
+  await controller.setProgressive(toggle.id, true)
+  await waitFor(() => tools.get('mcp__progressive-toggle__load_tool') !== undefined)
+  check('turning progressive on replaces tools with the loader', tools.get('mcp__progressive-toggle__echo') === undefined && tools.get('mcp__progressive-toggle__load_tool') !== undefined)
+  await controller.setProgressive(toggle.id, false)
+  await waitFor(() => tools.get('mcp__progressive-toggle__echo') !== undefined)
+  check('turning progressive off restores full tools', tools.get('mcp__progressive-toggle__echo') !== undefined && tools.get('mcp__progressive-toggle__load_tool') === undefined)
+  await controller.deleteServer(toggle.id)
 
   // 5. Disable unregisters the tools.
   await controller.setEnabled(demo.id, false)

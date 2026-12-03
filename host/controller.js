@@ -280,6 +280,7 @@ export class McpGuiController {
       groupId: server.groupId ?? '',
       groupName: group?.name ?? '',
       enabled: server.enabled !== false,
+      progressive: server.progressive !== false,
       transport: server.transport,
       protocolMode: server.protocolMode ?? 'legacy',
       protocolVersion: live?.protocolVersion,
@@ -579,6 +580,22 @@ export class McpGuiController {
     })
   }
 
+  /** Toggle progressive tool disclosure for one server. */
+  async setProgressive(id, progressive) {
+    return this.serialize(async () => {
+      const server = this.findServer(id)
+      if (server === undefined) throw new ApiError(404, 'not-found', '服务不存在')
+      const next = progressive === true
+      if (server.progressive === next) return this.serverView(server)
+      server.progressive = next
+      server.updatedAt = Date.now()
+      await saveDocument(this.document, this.dataDir)
+      await this.stopRuntime(id)
+      if (server.enabled !== false) await this.ensureRuntime(server)
+      return this.serverView(server)
+    })
+  }
+
   /** Test a saved server or a draft form without persisting anything. */
   async probe(input) {
     const draft = isPlainObject(input.server) ? input.server : undefined
@@ -827,6 +844,12 @@ export class McpGuiController {
       if (req.method === 'POST' && path === '/api/servers/enable') {
         const body = await readJsonBody(req)
         const server = await this.setEnabled(asString(body.id), body.enabled === true)
+        sendJson(res, 200, { ok: true, server })
+        return
+      }
+      if (req.method === 'POST' && path === '/api/servers/progressive') {
+        const body = await readJsonBody(req)
+        const server = await this.setProgressive(asString(body.id), body.progressive === true)
         sendJson(res, 200, { ok: true, server })
         return
       }

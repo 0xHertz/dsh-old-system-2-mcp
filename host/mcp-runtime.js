@@ -205,6 +205,10 @@ export class McpRuntime {
     this.controller = undefined
     this.toolDisposers = new Map()
     this.toolInfo = new Map()
+    this.progressiveEntries = []
+    this.loadedTools = new Set()
+    this.loadedAgents = new Map()
+    this.loaderName = undefined
     this.reconnectTimer = undefined
     this.reconnectAttempts = 0
     this.starting = undefined
@@ -214,6 +218,8 @@ export class McpRuntime {
       state: 'connecting',
       toolCount: 0,
       tools: [],
+      progressive: true,
+      registeredTools: [],
       lastError: '',
       connectedAt: undefined,
       attempt: 0,
@@ -303,10 +309,10 @@ export class McpRuntime {
         this.status.lastError = this.redact(error instanceof Error ? error.message : String(error))
       }
       await withTimeout(client.connect(transport), CONNECT_TIMEOUT_MS, this.controller.signal)
-      const listed = await withTimeout(client.listTools(undefined, { cacheMode: 'refresh' }), CONNECT_TIMEOUT_MS, this.controller.signal)
-      await this.applyTools(listed.tools, generation)
       const version = client.getServerVersion()
       this.status.serverInfo = version === undefined ? undefined : { name: version.name, version: version.version }
+      const listed = await withTimeout(client.listTools(undefined, { cacheMode: 'refresh' }), CONNECT_TIMEOUT_MS, this.controller.signal)
+      await this.applyTools(listed.tools, generation)
       this.status.protocolVersion = this.transport?.protocolVersion ?? client.protocolVersion
       if (this.reconnectTimer !== undefined) {
         clearTimeout(this.reconnectTimer)
@@ -332,7 +338,7 @@ export class McpRuntime {
     }
   }
 
-  /** Register one tool-list generation. */
+  /** Register one tool-list generation, progressively or fully. */
   async applyTools(tools, generation) {
     if (this.disposed) return
     if (generation !== undefined && generation !== this.generation) return
@@ -352,24 +358,160 @@ export class McpRuntime {
     for (const dispose of this.toolDisposers.values()) dispose()
     this.toolDisposers.clear()
     this.toolInfo.clear()
+    this.progressiveEntries = []
+    this.loadedTools.clear()
+    this.loadedAgents.clear()
+    this.loaderName = undefined
+    const progressive = this.server.progressive !== false
     const registered = new Map()
     try {
-      for (const entry of definitions) {
-        const dispose = this.ctx.tools.register(entry.definition)
-        registered.set(entry.publicName, dispose)
-        this.toolInfo.set(entry.publicName, { rawName: entry.tool.name, tool: entry.tool })
+      if (progressive) {
+        this.progressiveEntries = definitions
+        if (definitions.length > 0) {
+          const loader = this.createLoaderDefinition(definitions)
+          this.loaderName = loader.name
+          const dispose = this.ctx.tools.register(loader)
+          registered.set(loader.name, dispose)
+          this.toolInfo.set(loader.name, { rawName: undefined, tool: undefined })
+        }
+      } else {
+        for (const entry of definitions) {
+          const dispose = this.ctx.tools.register(entry.definition)
+          registered.set(entry.publicName, dispose)
+          this.toolInfo.set(entry.publicName, { rawName: entry.tool.name, tool: entry.tool })
+        }
       }
       this.toolDisposers = registered
-      this.status.toolCount = registered.size
-      this.status.tools = [...registered.keys()]
+      this.status.toolCount = definitions.length
+      this.status.tools = definitions.map((entry) => entry.publicName)
+      this.status.registeredTools = [...registered.keys()]
+      this.status.progressive = progressive
     } catch (error) {
       for (const dispose of registered.values()) dispose()
       this.toolDisposers.clear()
       this.toolInfo.clear()
+      this.progressiveEntries = []
+      this.loadedTools.clear()
+      this.loadedAgents.clear()
+      this.loaderName = undefined
       this.status.toolCount = 0
       this.status.tools = []
+      this.status.registeredTools = []
       this.status.lastError = this.redact(`工具注册失败：${error instanceof Error ? error.message : String(error)}`)
       this.logger.error(`mcp-gui(${this.server.name}): ${this.status.lastError}`)
+    }
+  }
+
+  /** Build the one compact loader used when progressive disclosure is enabled. */
+  createLoaderDefinition(entries) {
+    const serverName = this.server.name
+    const upstreamName = this.status.serverInfo?.name
+    const upstreamVersion = this.status.serverInfo?.version
+    const displayName = upstreamName ?? serverName
+    const serverLabel = upstreamVersion === undefined || upstreamVersion === '' ? displayName : `${displayName} ${upstreamVersion}`
+    const serverNames = [...new Set([serverName, upstreamName].filter((name) => typeof name === 'string' && name !== ''))]
+    const wrongPrefix = serverNames.length === 1
+      ? `"${serverNames[0]}:"`
+      : serverNames.map((name) => `"${name}:"`).join(' or ')
+    let loaderName = publicToolName(serverName, 'load_tool')
+    if (entries.some((entry) => entry.publicName === loaderName)) {
+      let index = 2
+      do {
+        loaderName = publicToolName(serverName, `load_tool_${index}`)
+        index += 1
+      } while (entries.some((entry) => entry.publicName === loaderName))
+    }
+    const lines = entries.map((entry) => `- ${entry.tool.name} — ${summarize(entry.tool.description ?? entry.tool.name, 200)}`)
+    const description = [
+      `Progressive tool directory for MCP server "${serverLabel}".`,
+      '',
+      'Pass only the bare tool name in the tool/tools arguments.',
+      `Do NOT prefix it with ${wrongPrefix} and do NOT use the mcp__... public name.`,
+      '',
+      ...lines,
+      '',
+      `Example: {"tools":["${entries[0]?.tool.name ?? 'tool_name'}"]}`,
+      `Wrong: {"tools":["${displayName}:${entries[0]?.tool.name ?? 'tool_name'}"]}`,
+      'After loading, call the returned mcp__<server>__<tool> names in the next step.',
+    ].join('\n')
+    return {
+      name: loaderName,
+      description,
+      parameters: {
+        type: 'object',
+        properties: {
+          tools: {
+            type: 'array',
+            items: { type: 'string' },
+            description: `Bare tool names, for example "${entries[0]?.tool.name ?? 'tool_name'}". Do not include a server-name prefix or the mcp__ prefix.`,
+          },
+          tool: {
+            type: 'string',
+            description: `A single bare tool name, for example "${entries[0]?.tool.name ?? 'tool_name'}"; shorthand for a one-item tools array.`,
+          },
+        },
+        additionalProperties: false,
+      },
+      timeoutMs: CALL_TIMEOUT_MS,
+      output: {
+        schema: { type: 'string' },
+        render: (_args, value) => [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }],
+      },
+      execute: async (args, exec) => {
+        const requested = []
+        if (typeof args?.tool === 'string' && args.tool.trim() !== '') requested.push(args.tool.trim())
+        if (Array.isArray(args?.tools)) {
+          for (const value of args.tools) {
+            if (typeof value === 'string' && value.trim() !== '') requested.push(value.trim())
+          }
+        }
+        const normalize = (value) => {
+          let name = value.trim()
+          for (const namePrefix of serverNames) {
+            const prefixed = `${namePrefix}:`
+            if (name.startsWith(prefixed)) name = name.slice(prefixed.length).trim()
+            const publicPrefix = `mcp__${namePrefix}__`
+            if (name.startsWith(publicPrefix)) name = name.slice(publicPrefix.length).trim()
+          }
+          return name
+        }
+        const unique = [...new Set(requested.map(normalize).filter((name) => name !== ''))]
+        if (unique.length === 0) throw new Error('请提供 tool 或 tools，至少包含一个工具名。')
+        if (this.client === undefined) throw new Error(`MCP 服务 "${serverName}" 当前未连接`)
+        const agent = exec?.agent
+        const scoped = agent !== undefined && agent !== null && (typeof agent === 'object' || typeof agent === 'function')
+        const lines = []
+        const unknown = []
+        for (const name of unique) {
+          const entry = this.progressiveEntries.find((candidate) => candidate.tool.name === name || candidate.publicName === name)
+          if (entry === undefined) {
+            unknown.push(name)
+            continue
+          }
+          const agents = this.loadedAgents.get(entry.publicName) ?? new WeakSet()
+          if (scoped) agents.add(agent)
+          this.loadedAgents.set(entry.publicName, agents)
+          const already = this.loadedTools.has(entry.publicName)
+          if (!already) {
+            const options = scoped ? { when: (context) => agents.has(context.agent) } : {}
+            const dispose = this.ctx.tools.register(entry.definition, options)
+            this.toolDisposers.set(entry.publicName, dispose)
+            this.toolInfo.set(entry.publicName, { rawName: entry.tool.name, tool: entry.tool })
+            this.loadedTools.add(entry.publicName)
+          }
+          lines.push(`${already ? 'already loaded' : 'loaded'} ${serverName}:${entry.tool.name} as ${entry.publicName}`)
+        }
+        if (lines.length === 0) {
+          throw new Error(`没有找到可加载的工具。未知工具：${unknown.join(', ')}`)
+        }
+        const summary = [
+          `Processed ${lines.length} tool(s) for the current Agent.`,
+          ...lines,
+          ...(unknown.length === 0 ? [] : [`Unknown: ${unknown.join(', ')}`]),
+          'The loaded definitions are visible only to the calling Agent; call the tool names in the next step.',
+        ].join('\n')
+        return summary
+      },
     }
   }
 
@@ -450,8 +592,13 @@ export class McpRuntime {
       for (const dispose of this.toolDisposers.values()) dispose()
       this.toolDisposers.clear()
       this.toolInfo.clear()
+      this.progressiveEntries = []
+      this.loadedTools.clear()
+      this.loadedAgents.clear()
+      this.loaderName = undefined
       this.status.toolCount = 0
       this.status.tools = []
+      this.status.registeredTools = []
     }
     this.closing = false
   }

@@ -67,6 +67,33 @@
 
 注意：组是“共享请求头”模型，不自动做 Cookie Domain/Path 匹配。跨域服务如果只认自己域名的 Cookie，请把它移出组单独认证，或让服务接受 Bearer。
 
+## 渐进式工具披露（默认开启）
+
+每个服务在"启用"开关旁边有"渐进披露"开关，默认开启；组内服务各自独立设置。
+
+开启时：
+
+- 不直接把所有 MCP 工具 schema 注入上下文；
+- 只注册一个 loader 工具，描述标题使用 **MCP server 自己提供的 `serverInfo.name + serverInfo.version`**，例如 `MCP server "picgo-mcp 1.0.0"`，并列出**裸工具名**：
+  ```text
+  - get_trending_topics — 工具简介
+  - get_latest_news — 工具简介
+  ```
+- 模型要使用工具时，先调用 loader，可一次传入一个或多个裸工具名：
+  ```json
+  { "tools": ["get_trending_topics", "get_latest_news"] }
+  ```
+- 不要传 `servername:toolname` 或 `mcp__server__tool`；执行端会兼容并剥离**插件配置名**和**MCP server 提供的名字**这两种前缀，但正确写法是裸工具名。
+- loader 注册这些工具的**完整定义**（description + parameters）；
+- 下一步模型可以直接调用正式工具；
+- 已加载的工具保留到断线/刷新/关闭渐进披露；
+- 加载后的工具只对**调用 loader 的那个 Agent** 可见；
+- 子 Agent、fork、恢复会话不会自动继承已加载的工具；它们需要各自调用 loader。
+
+关闭时：保持原行为，所有 MCP 工具完整注入上下文。
+
+这样可以显著减少大量微服务、大量工具时的上下文占用，代价是首次使用某个工具多一步 loader 调用。
+
 ## MCP 协议版本
 
 插件使用 DSH 安装内置的 `@modelcontextprotocol/client` 2.2.0，协议版本由 SDK 协商，每个服务可单独选择：

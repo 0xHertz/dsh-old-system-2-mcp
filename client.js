@@ -60,6 +60,10 @@ window.__ModuleLoader__.load({
         loginExpired: '登录捕获会话已过期，请重新打开登录页。',
         enabled: '已启用',
         disabled: '已停用',
+        progressive: '渐进披露',
+        progressiveHint: '默认开启：只注入服务名:工具名-简介；调用 loader 可一次加载一个或多个完整工具定义，且仅当前 Agent 可见。关闭后完整注入。',
+        noticeProgressiveOn: '已开启渐进披露。',
+        noticeProgressiveOff: '已关闭渐进披露，恢复完整工具注入。',
         tools: '工具',
         noTools: '未列出工具',
         target: '目标',
@@ -239,6 +243,10 @@ window.__ModuleLoader__.load({
         loginExpired: 'The capture session expired. Open the login page again.',
         enabled: 'Enabled',
         disabled: 'Disabled',
+        progressive: 'Progressive',
+        progressiveHint: 'Default on: inject server:tool - brief only; the loader can load one or more full definitions on demand, visible only to the calling Agent. Off: inject full tool definitions.',
+        noticeProgressiveOn: 'Progressive disclosure enabled.',
+        noticeProgressiveOff: 'Progressive disclosure disabled; full tool definitions are injected.',
         tools: 'tools',
         noTools: 'No tools listed',
         target: 'Target',
@@ -949,7 +957,7 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function ServerCard({ server, t, onEdit, onTest, onToggle, onDelete, onLogin, deleting, setDeleting, test, busy }) {
+    function ServerCard({ server, t, onEdit, onTest, onToggle, onProgressive, onDelete, onLogin, deleting, setDeleting, test, busy }) {
       const state = server.enabled === false ? 'disabled' : server.status?.state ?? 'idle'
       const color = STATUS_COLOR[state] ?? C.idle
       const authMode = server.auth?.mode ?? 'none'
@@ -987,9 +995,15 @@ window.__ModuleLoader__.load({
               : null,
           ),
           h('div', { style: { display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 8, flex: '0 0 auto' } },
-            h('div', { style: { display: 'flex', alignItems: 'center', gap: 8 } },
-              h('span', { style: { fontSize: 11, color: C.muted } }, server.enabled ? t('enabled') : t('disabled')),
-              h(Toggle, { checked: server.enabled, onChange: (value) => onToggle(server, value), label: server.name }),
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' } },
+              h('div', { style: { display: 'flex', alignItems: 'center', gap: 8 } },
+                h('span', { style: { fontSize: 11, color: C.muted } }, server.enabled ? t('enabled') : t('disabled')),
+                h(Toggle, { checked: server.enabled, onChange: (value) => onToggle(server, value), label: server.name }),
+              ),
+              h('div', { style: { display: 'flex', alignItems: 'center', gap: 8 }, title: t('progressiveHint') },
+                h('span', { style: { fontSize: 11, color: C.muted } }, t('progressive')),
+                h(Toggle, { checked: server.progressive !== false, onChange: (value) => onProgressive(server, value), label: t('progressive') }),
+              ),
             ),
             h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'flex-end' } },
               h('button', { type: 'button', style: buttonStyle('ghost', testing), disabled: testing, onClick: () => onTest(server) },
@@ -1831,6 +1845,20 @@ window.__ModuleLoader__.load({
         }
       }
 
+      const toggleProgressive = async (server, progressive) => {
+        setError('')
+        setBusy(`${server.id}:progressive`)
+        try {
+          await request('/api/servers/progressive', { body: { id: server.id, progressive } })
+          flash(progressive ? t('noticeProgressiveOn') : t('noticeProgressiveOff'))
+          await refresh()
+        } catch (failure) {
+          setError(failure.message)
+        } finally {
+          setBusy('')
+        }
+      }
+
       const deleteServer = async (server) => {
         setError('')
         setBusy(`${server.id}:delete`)
@@ -1975,6 +2003,7 @@ window.__ModuleLoader__.load({
                               onEdit: (item) => setEditing({ server: item }),
                               onTest: testServer,
                               onToggle: toggleServer,
+                              onProgressive: toggleProgressive,
                               onDelete: deleteServer,
                               onLogin: startLogin,
                               deleting,
@@ -1995,6 +2024,7 @@ window.__ModuleLoader__.load({
                           onEdit: (item) => setEditing({ server: item }),
                           onTest: testServer,
                           onToggle: toggleServer,
+                          onProgressive: toggleProgressive,
                           onDelete: deleteServer,
                           onLogin: startLogin,
                           deleting,
